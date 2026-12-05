@@ -238,7 +238,7 @@ local Window = Fluent:CreateWindow({
     Size = UDim2.fromOffset(610, 490),
     Acrylic = false,
     Theme = "Dark",
-    MinimizeKey = Enum.KeyCode.LeftControl
+    MinimizeKey = Enum.KeyCode.RightControl
 })
 
 local Tabs = {
@@ -446,16 +446,19 @@ local function directMoveTo(targetCF, activeFn, statusFn)
         return true
     end
 
-    local speed = (Options.TravelSpeed and tonumber(Options.TravelSpeed.Value)) or 19
-    if LocalPlayer:GetAttribute("Carrying") == "Trap" then
-        speed = math.min(speed, 17.5)
+    local speed = (Options.TravelSpeed and tonumber(Options.TravelSpeed.Value)) or 16
+    local maxSafeSpeed = (totalDist > 90) and 15.8 or 17.5
+    if hum.WalkSpeed > 0.5 and hum.WalkSpeed < 14 then
+        maxSafeSpeed = math.min(maxSafeSpeed, math.max(7.2, hum.WalkSpeed - 0.3))
     end
-    local maxTime = math.max(10, (totalDist / math.max(10, speed)) * 2.5 + 6)
+    speed = math.min(speed, maxSafeSpeed)
+    local maxTime = math.max(12, (totalDist / math.max(7, speed)) * 2.5 + 8)
     local t0 = os.clock()
     local last = t0
     local nextUi = 0
     local bestDistSoFar = totalDist
     local lastProgressAt = t0
+    local lastExpectedPos = nil
 
     local exclude = { char }
     for _, folderName in ipairs({ "Vehicles", "OrchardFruit", "OrchardDropped", "RoleNPCs", "CrabTraps" }) do
@@ -487,7 +490,13 @@ local function directMoveTo(targetCF, activeFn, statusFn)
 
     local function finishMove(ok)
         pcall(function() noclipConn:Disconnect() end)
-        pcall(function() hum.AutoRotate = prevAutoRotate end)
+        pcall(function()
+            if hum and hum.Parent and not hum.SeatPart then
+                hum.AutoRotate = true
+            else
+                hum.AutoRotate = prevAutoRotate
+            end
+        end)
         if char.Parent then
             for _, pName in ipairs({ "HumanoidRootPart", "UpperTorso", "LowerTorso", "Torso" }) do
                 local p = char:FindFirstChild(pName)
@@ -521,6 +530,11 @@ local function directMoveTo(targetCF, activeFn, statusFn)
         last = now
 
         local cur = hrp.Position
+        if lastExpectedPos and (Vector3.new(cur.X, 0, cur.Z) - Vector3.new(lastExpectedPos.X, 0, lastExpectedPos.Z)).Magnitude > 22 then
+            -- โดนเซิร์ฟเวอร์ดึงกลับไกล ให้หยุดและจัดเส้นทางใหม่จากตำแหน่งปัจจุบัน
+            task.wait(0.6)
+            return finishMove(false)
+        end
         local flatDiff = Vector3.new(dest.X - cur.X, 0, dest.Z - cur.Z)
         local flatDist = flatDiff.Magnitude
 
@@ -582,6 +596,7 @@ local function directMoveTo(targetCF, activeFn, statusFn)
         smoothY = smoothY + math.clamp(targetY - smoothY, -maxVertStep, maxVertStep)
 
         local nextPos = Vector3.new(nx, smoothY, nz)
+        lastExpectedPos = nextPos
         if flatDist > 3.2 then
             hrp.CFrame = levelCFrame(nextPos, Vector3.new(dest.X, smoothY, dest.Z))
         else
@@ -594,8 +609,28 @@ local function directMoveTo(targetCF, activeFn, statusFn)
     return finishMove(false)
 end
 
--- ตัวช่วยเดินทางอัจฉริยะ (เดินผ่านสะพานไม้ Boardwalk X=0 เมื่อข้ามโซนทะเล<->เกาะ เพื่อไม่จมน้ำและไม่โดน Anti-Fly)
-local function safeMoveTo(targetCF, activeFn, statusFn)
+-- ตัวช่วยเดินทางอัจฉริยะ (แยกสะพานไม้ฝั่งตะวันตก X=0 และฝั่งตะวันออก Boardwalk2 X=418 เพื่อไม่ติดแพ/ไม่ตกน้ำ)
+local function isEastSideX(x)
+    return (tonumber(x) or 0) >= 210
+end
+
+local function isEastPlotSide()
+    local map = workspace:FindFirstChild("Map")
+    local plots = map and map:FindFirstChild("Plots")
+    if plots then
+        for _, plot in ipairs(plots:GetChildren()) do
+            local anc = plot:FindFirstChild("Anchor")
+            if anc and anc:IsA("BasePart") and anc:GetAttribute("OwnerUserId") == LocalPlayer.UserId then
+                return isEastSideX(anc.Position.X)
+            end
+        end
+    end
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    return hrp and isEastSideX(hrp.Position.X) or false
+end
+
+local function safeMoveToOnce(targetCF, activeFn, statusFn)
     local char = LocalPlayer.Character
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     local hrp = char and char:FindFirstChild("HumanoidRootPart")
@@ -610,30 +645,68 @@ local function safeMoveTo(targetCF, activeFn, statusFn)
     local dest = goalCF.Position
     local flatDist = (Vector3.new(dest.X, 0, dest.Z) - Vector3.new(cur.X, 0, cur.Z)).Magnitude
 
-    local crossZone = (cur.Z < 425 and dest.Z >= 425) or (cur.Z >= 425 and dest.Z < 425)
-    local wideSea = (cur.Z < 420 and dest.Z < 420 and flatDist > 80 and (math.abs(cur.X) > 26 or math.abs(dest.X) > 26))
+    local curEast = isEastSideX(cur.X)
+    local destEast = isEastSideX(dest.X)
+    local curBwX = curEast and 418 or 0
+    local destBwX = destEast and 418 or 0
 
-    if crossZone or wideSea then
-        -- 1) เข้าหัวสะพานไม้ X=0 ก่อน (อยู่เกาะเดินมา BeachRamp (0,442) | อยู่ทะเลเข้าแกนสะพาน X=0)
-        if cur.Z >= 425 and dest.Z < 425 and math.abs(cur.X) > 24 then
-            local okR = directMoveTo(levelCFrame(Vector3.new(0, 9.5, 442), Vector3.new(0, 9.5, 12)), activeFn, statusFn)
-            if not okR then return false end
-        elseif cur.Z < 425 and math.abs(cur.X) > 24 then
-            local entryZ = math.clamp(cur.Z, 12, 412)
-            local okE = directMoveTo(levelCFrame(Vector3.new(0, 6.0, entryZ), dest), activeFn, statusFn)
+    local curInSea = cur.Z < 425
+    local destInSea = dest.Z < 425
+
+    if curInSea and not destInSea then
+        -- จากทะเลขึ้นเกาะ: ออกทางสะพานไม้ฝั่งที่อยู่ -> ขึ้น BeachRamp
+        if math.abs(cur.X - curBwX) > 24 then
+            local okE = directMoveTo(levelCFrame(Vector3.new(curBwX, 6.0, math.clamp(cur.Z, -20, 412)), dest), activeFn, statusFn)
             if not okE then return false end
         end
-        -- 2) วิ่งบนสะพานไม้ไปฝั่งปลายทาง
-        cur = hrp.Position
-        local exitZ = math.clamp(dest.Z, 12, 442)
-        if math.abs(exitZ - cur.Z) > 15 or math.abs(cur.X) > 22 then
-            local exitY = exitZ > 425 and 9.5 or 6.0
-            local okB = directMoveTo(levelCFrame(Vector3.new(0, exitY, exitZ), dest), activeFn, statusFn)
+        local okR = directMoveTo(levelCFrame(Vector3.new(curBwX, 9.5, 442), dest), activeFn, statusFn)
+        if not okR then return false end
+    elseif not curInSea and destInSea then
+        -- จากเกาะลงทะเล/ตลาด/แพ: เดินบนเกาะมาเข้า BeachRamp ฝั่งเป้าหมาย -> ลงสะพานไม้ฝั่งเป้าหมาย
+        local okR = directMoveTo(levelCFrame(Vector3.new(destBwX, 9.5, 442), Vector3.new(destBwX, 6.0, -20)), activeFn, statusFn)
+        if not okR then return false end
+        local exitZ = math.clamp(dest.Z, -24, 412)
+        if math.abs(exitZ - 442) > 15 or math.abs(dest.X - destBwX) > 22 then
+            local okB = directMoveTo(levelCFrame(Vector3.new(destBwX, 6.0, exitZ), dest), activeFn, statusFn)
+            if not okB then return false end
+        end
+    elseif curInSea and destInSea then
+        if curEast ~= destEast then
+            -- ข้ามฝั่งทะเลตะวันออก<->ตะวันตก ผ่าน Ramp + เกาะ + Ramp อีกฝั่ง เพื่อไม่ติดรั้วแพ/เรือกลางทะเล
+            if math.abs(cur.X - curBwX) > 24 then
+                local okE = directMoveTo(levelCFrame(Vector3.new(curBwX, 6.0, math.clamp(cur.Z, -20, 412)), Vector3.new(curBwX, 9.5, 442)), activeFn, statusFn)
+                if not okE then return false end
+            end
+            if not directMoveTo(levelCFrame(Vector3.new(curBwX, 9.5, 442), Vector3.new(destBwX, 9.5, 442)), activeFn, statusFn) then return false end
+            if not directMoveTo(levelCFrame(Vector3.new(destBwX, 9.5, 442), Vector3.new(destBwX, 6.0, -20)), activeFn, statusFn) then return false end
+            local exitZ = math.clamp(dest.Z, -24, 412)
+            if not directMoveTo(levelCFrame(Vector3.new(destBwX, 6.0, exitZ), dest), activeFn, statusFn) then return false end
+        elseif flatDist > 55 and (math.abs(cur.X - curBwX) > 24 or math.abs(dest.X - destBwX) > 24) then
+            -- อยู่ทะเลฝั่งเดียวกันแต่ไกล -> วิ่งผ่านสะพานไม้แกน curBwX
+            if math.abs(cur.X - curBwX) > 24 then
+                local okE = directMoveTo(levelCFrame(Vector3.new(curBwX, 6.0, math.clamp(cur.Z, -20, 412)), dest), activeFn, statusFn)
+                if not okE then return false end
+            end
+            local exitZ = math.clamp(dest.Z, -24, 412)
+            local okB = directMoveTo(levelCFrame(Vector3.new(curBwX, 6.0, exitZ), dest), activeFn, statusFn)
             if not okB then return false end
         end
     end
 
     return directMoveTo(goalCF, activeFn, statusFn)
+end
+
+local function safeMoveTo(targetCF, activeFn, statusFn)
+    for attempt = 1, 2 do
+        if safeMoveToOnce(targetCF, activeFn, statusFn) then
+            return true
+        end
+        if state.cancelTravel or (activeFn and not activeFn()) or isImprisoned(LocalPlayer.Character) then
+            return false
+        end
+        if attempt == 1 then task.wait(0.6) end
+    end
+    return false
 end
 
 local function getMyRaftCFrame()
@@ -664,6 +737,8 @@ local function getMyRaftRackCFrame()
         for _, m in ipairs(rackFolder:GetChildren()) do
             if m:IsA("Model") then
                 return flattenCF(m:GetPivot()) + Vector3.new(0, 3.0, 0)
+            elseif m:IsA("BasePart") then
+                return flattenCF(m.CFrame) + Vector3.new(0, 3.0, 0)
             end
         end
     end
@@ -695,10 +770,20 @@ local function getLandmarkCFrame(key)
         local cf = getMyRaftCFrame()
         return cf
     elseif key == "market" then
+        local east = isEastPlotSide()
         local rn = workspace:FindFirstChild("RoleNPCs")
-        local buyer = rn and rn:FindFirstChild("NPC_fish_buyer")
+        local buyerName = east and "NPC_fish_buyer#2" or "NPC_fish_buyer"
+        local buyer = rn and (rn:FindFirstChild(buyerName) or rn:FindFirstChild("NPC_fish_buyer"))
         local bp = findPos(buyer)
-        if bp then return CFrame.new(bp + Vector3.new(-1.5, 2.5, 3.5)) end
+        if bp and isEastSideX(bp.X) == east then
+            return CFrame.new(bp + Vector3.new(-1.5, 2.5, 3.5))
+        end
+        if east then
+            local p2h = map and map:FindFirstChild("Pier2Head")
+            local m2 = p2h and p2h:FindFirstChild("FishMarket")
+            local p2 = findPos(m2)
+            return p2 and CFrame.new(p2 + Vector3.new(2, 5.5, 0)) or CFrame.new(397, 8.5, -24)
+        end
         local m = vil and vil:FindFirstChild("FishMarket")
         local p = findPos(m)
         return p and CFrame.new(p + Vector3.new(0, 5, 0)) or CFrame.new(-21, 9, -25)
@@ -712,7 +797,7 @@ local function getLandmarkCFrame(key)
         local rj = workspace:FindFirstChild("RubberJob")
         local d = rj and rj:FindFirstChild("RubberJobDesk")
         local p = findPos(d)
-        return p and CFrame.new(p + Vector3.new(0, 2.5, 4)) or CFrame.new(361.5, 12.5, 652)
+        return p and CFrame.new(p + Vector3.new(0, 2.5, 4)) or CFrame.new(361.5, 12.5, 651.5)
     elseif key == "rubberGarden" then
         local g = isl and isl:FindFirstChild("Garden_Rubber")
         local p = findPos(g)
@@ -732,7 +817,7 @@ local function getLandmarkCFrame(key)
     elseif key == "farmShop" then
         local s = isl and isl:FindFirstChild("FarmShop")
         local p = findPos(s)
-        return p and CFrame.new(p + Vector3.new(0, 3.5, 6)) or CFrame.new(130, 10.5, 609)
+        return p and CFrame.new(p + Vector3.new(0, 3.5, 6)) or CFrame.new(130, 10.5, 607)
     elseif key == "plaza" then
         local s = isl and isl:FindFirstChild("LandingPlaza")
         local p = findPos(s)
@@ -745,25 +830,62 @@ local function getLandmarkCFrame(key)
     return nil
 end
 
--- Helper: เรียก Remote พร้อมจัดการ TOO_FAST / MOVE_WAIT
+-- Helper: เรียก Remote พร้อมจัดการ TOO_FAST / MOVE_WAIT สูงสุด 3 ครั้ง
 local function invokeWithRetry(remote, ...)
     if not remote then return false, nil end
     local args = table.pack(...)
-    local ok, res = pcall(remote.InvokeServer, remote, table.unpack(args, 1, args.n))
-    if ok and type(res) == "table" and not res.ok and (res.key == "TOO_FAST" or res.key == "MOVE_WAIT") then
-        task.wait(1.3)
+    local ok, res
+    for attempt = 1, 3 do
         ok, res = pcall(remote.InvokeServer, remote, table.unpack(args, 1, args.n))
+        if ok and type(res) == "table" and not res.ok and (res.key == "TOO_FAST" or res.key == "MOVE_WAIT") and attempt < 3 then
+            task.wait(1.45)
+        else
+            break
+        end
     end
     return ok, res
 end
 
 local function ensureQuitRubberJob()
-    if LocalPlayer:GetAttribute("Job") ~= "Rubber" then return false end
+    if LocalPlayer:GetAttribute("Job") ~= "Rubber" then return true end
     local rr = getRemote("RubberJob")
     if not rr then return false end
-    local ok, res = invokeWithRetry(rr, "Quit")
+    for attempt = 1, 5 do
+        if LocalPlayer:GetAttribute("Job") ~= "Rubber" then return true end
+        local ok, res = pcall(rr.InvokeServer, rr, "Quit")
+        if ok and type(res) == "table" and (res.ok or res.key == "JOB_RUBBER_NOT_ON") then
+            task.wait(0.3)
+            return true
+        end
+        if ok and type(res) == "table" and (res.key == "TOO_FAST" or res.key == "MOVE_WAIT") and attempt < 5 then
+            task.wait(1.35)
+        else
+            task.wait(0.5)
+        end
+    end
+    return LocalPlayer:GetAttribute("Job") ~= "Rubber"
+end
+
+local function pickCrabBait(preferFoldIfNone)
+    local chunks = tonumber(LocalPlayer:GetAttribute("BaitChunk")) or 0
+    local smalls = tonumber(LocalPlayer:GetAttribute("BaitSmallFish")) or 0
+    if chunks > 0 then return "Chunk" end
+    if smalls > 0 then return "Fish" end
+    return preferFoldIfNone and "Fold" or nil
+end
+
+local function ensureClearCarriedTrap(activeFn, statusFn)
+    if LocalPlayer:GetAttribute("Carrying") ~= "Trap" then return true end
+    local storeR = getRemote("TrapStore")
+    if not storeR then return false end
+    local rackCF = getMyRaftRackCFrame()
+    if rackCF then
+        local okM = safeMoveTo(rackCF, activeFn or isAlive, statusFn)
+        if not okM then return false end
+    end
+    invokeWithRetry(storeR)
     task.wait(0.3)
-    return ok and type(res) == "table" and res.ok == true
+    return LocalPlayer:GetAttribute("Carrying") ~= "Trap"
 end
 
 local function sellAllFishRemote()
@@ -1089,10 +1211,10 @@ Tabs.Rich:AddToggle("AntiDrown", {
 
 Tabs.Rich:AddSlider("TravelSpeed", {
     Title = "ความเร็วในการเดินทาง (studs/s)",
-    Description = "แนะนำ 18-19 วิ่งทะลุสิ่งกีดขวางเร็วสุดโดยไม่โดนเซิร์ฟเวอร์ดีดกลับ (วาปไกลทันทีถูกดีดกลับ)",
-    Default = 19,
-    Min = 14,
-    Max = 21,
+    Description = "แนะนำ 15-16 (เท่าความเร็วเดินจริง เดินทางไกลข้ามเกาะ/ทะเลไม่มีเซิร์ฟเวอร์ดึงกลับ)",
+    Default = 16,
+    Min = 12,
+    Max = 18,
     Rounding = 0
 })
 
@@ -1380,9 +1502,16 @@ Tabs.Crab:AddButton({
                 task.wait(0.4)
             end
             if depR then
-                local bait = crabBaitMap[Options.CrabBaitMode.Value] or "Chunk"
-                if bait == "Fold" then bait = "Chunk" end
-                local ok, res = pcall(depR.InvokeServer, depR, bait, 1)
+                local wanted = crabBaitMap[Options.CrabBaitMode.Value] or "Chunk"
+                local bait = wanted
+                if wanted == "Fold" or (wanted == "Chunk" and (tonumber(LocalPlayer:GetAttribute("BaitChunk")) or 0) <= 0) then
+                    bait = pickCrabBait(false)
+                end
+                if not bait then
+                    Fluent:Notify({ Title = "HeeYai | ดักปู", Content = "ไม่มีเหยื่อในตัว (ซื้อปลาหั่นหรือตกปลาเล็กก่อน)", Duration = 4 })
+                    return
+                end
+                local ok, res = pcall(depR.InvokeServer, depR, bait, Vector3.new(0, 0, -1))
                 Fluent:Notify({
                     Title = "HeeYai | ดักปู",
                     Content = (ok and type(res) == "table" and res.ok) and "หย่อนไซปูเรียบร้อย!" or ("ผลลัพธ์: " .. tostring(ok and type(res) == "table" and res.key or res)),
@@ -1445,7 +1574,7 @@ Tabs.Orchard:AddDropdown("OrchardFilter", {
     Title = "เลือกชนิดผลไม้ที่ต้องการฟาร์ม",
     Values = { "Durian", "Sator", "Palm", "Coconut" },
     Multi = true,
-    Default = { "Durian", "Palm", "Coconut" }
+    Default = { "Palm", "Coconut" }
 })
 
 Tabs.Orchard:AddButton({
@@ -1919,6 +2048,9 @@ local function doOneFishCatch(activeFlagFn, customAimDir, statusCb)
     if (Options.AutoFish and Options.AutoFish.Value) or (Options.AutoRich and Options.AutoRich.Value) then
         ensureQuitRubberJob()
     end
+    if LocalPlayer:GetAttribute("Carrying") == "Trap" and Options.AutoRich and Options.AutoRich.Value then
+        ensureClearCarriedTrap(activeFlagFn)
+    end
 
     local blockWhy = checkCastBlock(char, hum)
     if blockWhy then return false, blockWhy end
@@ -2194,9 +2326,21 @@ task.spawn(function()
             return
         end
 
-        local money = tonumber(LocalPlayer:GetAttribute("Money")) or 0
-        local smallFish = tonumber(LocalPlayer:GetAttribute("BaitSmallFish")) or 0
-        if money < 40 and smallFish <= 0 then return end
+        if not pickCrabBait(false) then
+            if carrying then
+                ensureClearCarriedTrap(richOn, function(d) updateRichStatus("เก็บไซปูกลับชั้นวาง (ไม่มีเหยื่อ) " .. d .. "m", "วางไซปู") end)
+            end
+            return
+        end
+
+        local east = isEastPlotSide()
+        local candidates = east and {
+            Vector3.new(368, 5.4, 385), Vector3.new(350, 5.4, 385), Vector3.new(368, 5.4, 403), Vector3.new(350, 5.4, 403),
+            Vector3.new(465, 5.4, 385), Vector3.new(485, 5.4, 385), Vector3.new(465, 5.4, 403), Vector3.new(485, 5.4, 403),
+        } or {
+            Vector3.new(65, 5.4, 385), Vector3.new(83, 5.4, 385), Vector3.new(101, 5.4, 385), Vector3.new(119, 5.4, 385),
+            Vector3.new(65, 5.4, 403), Vector3.new(83, 5.4, 403), Vector3.new(101, 5.4, 403), Vector3.new(119, 5.4, 403),
+        }
 
         local tries = 0
         while richOn() and tries < 3 do
@@ -2204,6 +2348,12 @@ task.spawn(function()
             trapsOwned, deployedCount = getTrapStatus()
             carrying = LocalPlayer:GetAttribute("Carrying") == "Trap"
             if not carrying and trapsOwned <= deployedCount then break end
+
+            local baitChoice = pickCrabBait(false)
+            if not baitChoice then
+                if carrying then ensureClearCarriedTrap(richOn) end
+                break
+            end
 
             if not carrying then
                 local rackCF = getMyRaftRackCFrame()
@@ -2222,11 +2372,10 @@ task.spawn(function()
                 task.wait(0.25)
             end
 
-            -- หาจุดวางในโซน NearShore (X=65..119, Z=385..403) นอก NO_DEPLOY_BOXES เดินจาก Boardwalk แค่ 2 วิ ห่างไซอื่น >= 16 studs
+            -- หาจุดวางในโซน NearShore ฝั่งเดียวกับแพ (นอก NO_DEPLOY_BOXES, ห่างไซอื่น >= 16 studs)
             local deployPos = nil
             local ctFolder = workspace:FindFirstChild("CrabTraps")
-            for k = 0, 7 do
-                local cand = Vector3.new(65 + (k % 4) * 18, 5.4, 385 + math.floor(k / 4) * 18)
+            for _, cand in ipairs(candidates) do
                 local tooClose = false
                 if ctFolder then
                     for _, tr in ipairs(ctFolder:GetChildren()) do
@@ -2248,18 +2397,19 @@ task.spawn(function()
             end)
             if not okMove or not richOn() then break end
 
-            local mNow = tonumber(LocalPlayer:GetAttribute("Money")) or 0
-            local sfNow = tonumber(LocalPlayer:GetAttribute("BaitSmallFish")) or 0
-            local baitChoice = (mNow >= 40) and "Chunk" or (sfNow > 0 and "Fish" or nil)
+            baitChoice = pickCrabBait(false)
             if not baitChoice then break end
 
             updateRichStatus("กำลังวางไซดักปู (" .. baitChoice .. ")...", "วางไซปู")
-            local okDep, depRes = invokeWithRetry(trapDeployR, baitChoice, nil)
+            local okDep, depRes = invokeWithRetry(trapDeployR, baitChoice, Vector3.new(0, 0, -1))
             if not okDep or type(depRes) ~= "table" or not depRes.ok then
                 state.nextTrapTakeTry = os.clock() + 30
                 break
             end
             task.wait(0.45)
+        end
+        if LocalPlayer:GetAttribute("Carrying") == "Trap" and richOn() then
+            ensureClearCarriedTrap(richOn)
         end
     end
 
@@ -2440,7 +2590,11 @@ task.spawn(function()
 
         -- B) กรีดยางถูกกฎหมาย (Rubber Job 4 ต้น -> จ่ายค่าจ้าง ฿1,200 - ฿6,000 ไม่ติดดาว!)
         if Options.RichDoRubber.Value and rubberRemote then
-            if char:FindFirstChild("HeldFish") or LocalPlayer:GetAttribute("Carrying") ~= nil then
+            if LocalPlayer:GetAttribute("Carrying") == "Trap" then
+                ensureClearCarriedTrap(richOn, function(d) updateRichStatus("เก็บไซปูบนแพก่อนขึ้นเกาะ (" .. d .. "m)", "เตรียมตัว") end)
+                if not richOn() or isImprisoned(char) then return end
+            end
+            if char:FindFirstChild("HeldFish") or (LocalPlayer:GetAttribute("Carrying") ~= nil and LocalPlayer:GetAttribute("Carrying") ~= "Trap") then
                 sellAtFishMarket()
                 if not richOn() or isImprisoned(char) then return end
             end
@@ -2452,7 +2606,7 @@ task.spawn(function()
                     end)
                     if okM and richOn() and not isImprisoned(char) then
                         hum:UnequipTools()
-                        task.wait(0.25)
+                        task.wait(0.3)
                         updateRichStatus("กำลังสมัครงานกรีดยาง...", "กรีดยาง")
                         invokeWithRetry(rubberRemote, "SignUp")
                         task.wait(0.35)
@@ -2462,7 +2616,9 @@ task.spawn(function()
 
             if LocalPlayer:GetAttribute("Job") == "Rubber" then
                 local tappedThisRound = 0
-                while richOn() and not isImprisoned(char) and tappedThisRound < 4 do
+                local treeAttempts = 0
+                while richOn() and not isImprisoned(char) and tappedThisRound < 4 and treeAttempts < 14 do
+                    treeAttempts = treeAttempts + 1
                     local targetTree, bestScore = nil, -math.huge
                     local now = os.clock()
                     for _, t in ipairs(CollectionService:GetTagged("HarvestTree")) do
@@ -2511,12 +2667,12 @@ task.spawn(function()
                             richTreeRestUntil[targetTree] = os.clock() + 305
                             updateRichStatus("กรีดสำเร็จ! (" .. tappedThisRound .. "/4)", "กรีดยาง")
                         else
-                            richTreeRestUntil[targetTree] = os.clock() + 30
-                            break
+                            richTreeRestUntil[targetTree] = os.clock() + 35
                         end
                     else
-                        richTreeRestUntil[targetTree] = os.clock() + 30
-                        break
+                        local failKey = okStart and type(sRes) == "table" and sRes.key or ""
+                        local restDur = (failKey == "JOB_RUBBER_RESTING" or failKey == "JOB_RUBBER_HAS_LUMP") and 180 or 35
+                        richTreeRestUntil[targetTree] = os.clock() + restDur
                     end
                     task.wait(0.35)
                 end
@@ -2568,8 +2724,7 @@ task.spawn(function()
                                     if okF and type(fRes) == "table" and fRes.ok then
                                         state.crabPulled = state.crabPulled + 1
                                         task.wait(0.3)
-                                        local money = tonumber(LocalPlayer:GetAttribute("Money")) or 0
-                                        local baitChoice = (money >= 40) and "Chunk" or ((tonumber(LocalPlayer:GetAttribute("BaitSmallFish")) or 0) > 0 and "Fish" or "Fold")
+                                        local baitChoice = pickCrabBait(true)
                                         if afterCrabR then pcall(afterCrabR.InvokeServer, afterCrabR, trapId, baitChoice) end
                                     end
                                 end
@@ -2792,6 +2947,7 @@ task.spawn(function()
     local finishCutR = getRemote("FinishCut")
     local cancelCutR = getRemote("CancelCut")
     local treeRestUntil = {}
+    local rubberRoundTaps = 0
 
     local function rubOn()
         return isAlive() and Options.AutoRubber.Value and not Options.AutoRich.Value
@@ -2800,6 +2956,10 @@ task.spawn(function()
     while isAlive() do
         if Options.AutoRich.Value or (not Options.AutoRubber.Value and not Options.AutoRubberCup.Value) then
             if state.rubberStatus ~= "พร้อมใช้งาน" then updateRubberStatus("พร้อมใช้งาน") end
+            if rubberRoundTaps > 0 and not Options.AutoRich.Value then
+                rubberRoundTaps = 0
+                ensureQuitRubberJob()
+            end
             task.wait(0.3)
             continue
         end
@@ -2882,16 +3042,22 @@ task.spawn(function()
 
                         if okFin and type(finRes) == "table" and finRes.ok then
                             state.rubberTapped = state.rubberTapped + 1
+                            rubberRoundTaps = rubberRoundTaps + 1
                             treeRestUntil[targetTree] = os.clock() + 305
-                            updateRubberStatus("กรีดสำเร็จ! (" .. targetTree.Name .. ")")
+                            updateRubberStatus("กรีดสำเร็จ! (" .. targetTree.Name .. ") รอบนี้ " .. rubberRoundTaps .. "/4")
+                            if rubberRoundTaps >= 4 then
+                                updateRubberStatus("ครบ 4 ต้นแล้ว กำลังรับค่าจ้าง...")
+                                ensureQuitRubberJob()
+                                rubberRoundTaps = 0
+                            end
                         else
                             local key = okFin and type(finRes) == "table" and finRes.key or tostring(finRes)
-                            treeRestUntil[targetTree] = os.clock() + 30
+                            treeRestUntil[targetTree] = os.clock() + 35
                             updateRubberStatus("ผลกรีด: " .. tostring(key))
                         end
                     else
                         local key = okStart and type(startRes) == "table" and startRes.key or tostring(startRes)
-                        treeRestUntil[targetTree] = os.clock() + 30
+                        treeRestUntil[targetTree] = os.clock() + ((key == "JOB_RUBBER_RESTING" or key == "JOB_RUBBER_HAS_LUMP") and 180 or 35)
                         updateRubberStatus("ข้ามต้น (" .. tostring(key) .. ")")
                     end
                 end
@@ -3022,6 +3188,11 @@ task.spawn(function()
                     updateCrabStatus("ดึงไซสำเร็จ! กำลังจัดการเหยื่อ...")
                     task.wait(0.3)
                     local action = crabBaitMap[Options.CrabBaitMode.Value] or "Chunk"
+                    if action == "Chunk" and (tonumber(LocalPlayer:GetAttribute("BaitChunk")) or 0) <= 0 then
+                        action = pickCrabBait(true)
+                    elseif action == "Fish" and (tonumber(LocalPlayer:GetAttribute("BaitSmallFish")) or 0) <= 0 then
+                        action = pickCrabBait(true)
+                    end
                     if afterR then pcall(afterR.InvokeServer, afterR, trapId, action) end
                     updateCrabStatus("เรียบร้อย (" .. action .. ")")
                 else
@@ -3117,6 +3288,11 @@ task.spawn(function()
             updateOrchardStatus("ไม่มีผลไม้ที่ตรงเงื่อนไข...")
             task.wait(1.5)
             continue
+        end
+
+        if LocalPlayer:GetAttribute("Carrying") == "Fruit" and putBasketR then
+            pcall(putBasketR.InvokeServer, putBasketR)
+            task.wait(0.25)
         end
 
         local reqTool = toolNeed[targetType]
@@ -3234,23 +3410,25 @@ InterfaceManager:SetLibrary(Fluent)
 SaveManager:IgnoreThemeSettings()
 SaveManager:SetIgnoreIndexes({})
 
-InterfaceManager:SetFolder("HeeYai")
-SaveManager:SetFolder("HeeYai/NativeSoutherner")
+pcall(function() InterfaceManager:SetFolder("HeeYai") end)
+pcall(function() SaveManager:SetFolder("HeeYai/NativeSoutherner") end)
 
-InterfaceManager:BuildInterfaceSection(Tabs.Settings)
-SaveManager:BuildConfigSection(Tabs.Settings)
+pcall(function() InterfaceManager:BuildInterfaceSection(Tabs.Settings) end)
+pcall(function() SaveManager:BuildConfigSection(Tabs.Settings) end)
 
-Window:SelectTab(1)
+pcall(function() Window:SelectTab(1) end)
 updateRichStatus("พร้อมทำงาน (คลิกเดียวเริ่มฟาร์ม)", "-")
 updateStatus("พร้อมใช้งาน")
 updateRubberStatus("พร้อมใช้งาน")
 updateCrabStatus("พร้อมใช้งาน")
 updateOrchardStatus("พร้อมใช้งาน")
 
-Fluent:Notify({
-    Title = "HeeYai Hub",
-    Content = "อัปเดตโหมดไก่ตัน + แก้บัคตัวบิดมั่วเรียบร้อยแล้ว!",
-    Duration = 5
-})
+pcall(function()
+    Fluent:Notify({
+        Title = "HeeYai Hub",
+        Content = "อัปเดตแก้บัคข้ามเซิฟ (ฝั่งตะวันออก/ตะวันตก + เหยื่อ + กรีดยาง + กันจมน้ำ) แล้ว!",
+        Duration = 5
+    })
+end)
 
-SaveManager:LoadAutoloadConfig()
+pcall(function() SaveManager:LoadAutoloadConfig() end)
